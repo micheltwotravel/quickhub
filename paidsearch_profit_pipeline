@@ -1,0 +1,454 @@
+import os
+import math
+import time
+import json
+import requests
+import pandas as pd
+from dateutil import parser
+from datetime import datetime, timezone
+
+# =========================================================
+# CONFIG (EDITA ESTO)
+# =========================================================
+
+CONFIG = {
+    # ---------- HUBSPOT ----------
+    # Crea un Private App token en HubSpot y pégalo acá
+    "HUBSPOT_PRIVATE_APP_TOKEN": os.getenv("HUBSPOT_TOKEN", "PASTE_HUBSPOT_TOKEN_HERE"),
+
+    # Qué deals cuentan como "Paid Search"
+    # OJO: en HubSpot esto puede venir en propiedades como:
+    # hs_analytics_source, hs_analytics_source_data_1, hs_analytics_source_data_2,
+    # o "original_source"/"original_source_drill_down_1" dependiendo del portal.
+    #
+    # Este script intenta detectar por texto.
+    "PAID_SEARCH_KEYWORDS": ["paid search", "ppc", "google ads", "search ads", "sem"],
+
+    # Pipeline: solo deals cerrados ganados (si quieres)
+    "ONLY_CLOSED_WON": True,
+
+    # Rango de fechas (ISO). Si lo dejas None, usa últimos 365 días
+    "DATE_FROM": None,  # "2025-01-01"
+    "DATE_TO": None,    # "2025-12-31"
+
+    # ---------- QUICKBOOKS ONLINE ----------
+    # Necesitas OAuth2: client_id, client_secret, refresh_token, realm_id
+    "QBO_CLIENT_ID": os.getenv("QBO_CLIENT_ID", "PASTE_QBO_CLIENT_ID"),
+    "QBO_CLIENT_SECRET": os.getenv("QBO_CLIENT_SECRET", "PASTE_QBO_CLIENT_SECRET"),
+    "QBO_REFRESH_TOKEN": os.getenv("QBO_REFRESH_TOKEN", "PASTE_QBO_REFRESH_TOKEN"),
+    "QBO_REALM_ID": os.getenv("QBO_REALM_ID", "PASTE_QBO_REALM_ID"),
+    "QBO_ENV": os.getenv("QBO_ENV", "production"),  # "production" o "sandbox"
+
+    # Profit fallback si no hay PurchaseCost en items (ej: 0.35 = 35% costo)
+    # profit_est = revenue * (1 - DEFAULT_COST_RATE)
+    "DEFAULT_COST_RATE": 0.35,
+
+    # Para no reconsultar items muchas veces
+    "CACHE_ITEMS": True,
+}
+
+# =========================================================
+# Helpers generales
+# =========================================================
+
+def iso_to_dt(s):
+    if not s:
+        return None
+    return parser.isoparse(s)
+
+def dt_to_month_key(dt):
+    return dt.strftime("%Y-%m")
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+def safe_float(x):
+    try:
+        if x is None or x == "":
+            return None
+        return float(x)
+    except Exception:
+        return None
+
+def contains_paid_search(text, keywords):
+    if not text:
+        return False
+    t = str(text).strip().lower()
+    return any(k in t for k in keywords)
+
+# =========================================================
+# HUBSPOT
+# =========================================================
+
+def hubspot_headers():
+    return {"Authorization": f"Bearer {CONFIG['HUBSPOT_PRIVATE_APP_TOKEN']}",
+            "Content-Type": "application/json"}
+
+def hubspot_search_deals(after=None, limit=100, filters=None, properties=None):
+    url = "https://api.hubapi.com/crm/v3/objects/deals/search"
+    payload = {
+        "limit": limit,
+        "after": after,
+        "filterGroups": [{"filters": filters or []}],
+        "properties": properties or [],
+        "sorts": ["-closedate"]
+    }
+    # HubSpot no quiere "after": null
+    if after is None:
+        payload.pop("after", None)
+
+    r = requests.post(url, headers=hubspot_headers(), json=payload, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+def hubspot_get_company_for_deal(deal_id):
+    # Asociaciones: deal -> company
+    url = f"https://api.hubapi.com/crm/v3/objects/deals/{deal_id}/associations/companies"
+    r = requests.get(url, headers=hubspot_headers(), timeout=60)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    data = r.json()
+    results = data.get("results", [])
+    if not results:
+        return None
+    # devuelve el primer companyId
+    return str(results[0].get("id"))
+
+def fetch_hubspot_paidsearch_deals():
+    if CONFIG["HUBSPOT_PRIVATE_APP_TOKEN"].startswith("PASTE_"):
+        raise ValueError("Falta HUBSPOT_PRIVATE_APP_TOKEN")
+
+    # rango fechas
+    date_to = iso_to_dt(CONFIG["DATE_TO"]) or now_utc()
+    date_from = iso_to_dt(CONFIG["DATE_FROM"]) or (date_to.replace(year=date_to.year - 1))
+
+    # filtros por closedate (ms epoch)
+    # HubSpot usa ms epoch para fechas en Search
+    start_ms = int(date_from.timestamp() * 1000)
+    end_ms = int(date_to.timestamp() * 1000)
+
+    filters = [
+        {"propertyName": "closedate", "operator": "GTE", "value": str(start_ms)},
+        {"propertyName": "closedate", "operator": "LTE", "value": str(end_ms)},
+    ]
+
+    # si solo closed won
+    if CONFIG["ONLY_CLOSED_WON"]:
+        # Nota: el valor exacto depende del portal; "closedwon" suele funcionar si es default.
+        filters.append({"propertyName": "dealstage", "operator": "EQ", "value": "closedwon"})
+
+    # propiedades a traer (ponemos varias "source" comunes)
+    props = [
+        "dealname", "amount", "closedate", "dealstage",
+        "hs_analytics_source", "hs_analytics_source_data_1", "hs_analytics_source_data_2",
+        "original_source", "original_source_drill_down_1", "original_source_drill_down_2",
+        "hubspot_owner_id"
+    ]
+
+    all_rows = []
+    after = None
+
+    while True:
+        data = hubspot_search_deals(after=after, limit=100, filters=filters, properties=props)
+        results = data.get("results", [])
+        if not results:
+            break
+
+        for d in results:
+            deal_id = str(d.get("id"))
+            p = d.get("properties", {}) or {}
+
+            amount = safe_float(p.get("amount"))
+            closedate = p.get("closedate")
+            # closedate viene como ms epoch string o ISO a veces; tratamos ambos
+            dt = None
+            if closedate:
+                try:
+                    if str(closedate).isdigit():
+                        dt = datetime.fromtimestamp(int(closedate) / 1000, tz=timezone.utc)
+                    else:
+                        dt = parser.isoparse(closedate)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                except Exception:
+                    dt = None
+
+            # detectar Paid Search por cualquiera de las props "source"
+            source_fields = [
+                p.get("hs_analytics_source"),
+                p.get("hs_analytics_source_data_1"),
+                p.get("hs_analytics_source_data_2"),
+                p.get("original_source"),
+                p.get("original_source_drill_down_1"),
+                p.get("original_source_drill_down_2"),
+            ]
+            source_join = " | ".join([str(x) for x in source_fields if x])
+
+            is_paid = (
+                contains_paid_search(source_join, CONFIG["PAID_SEARCH_KEYWORDS"]) or
+                (str(p.get("hs_analytics_source") or "").strip().upper() in ["PAID_SEARCH", "PAIDSEARCH"])
+            )
+            if not is_paid:
+                continue
+
+            company_id = hubspot_get_company_for_deal(deal_id)
+
+            all_rows.append({
+                "deal_id": deal_id,
+                "dealname": p.get("dealname"),
+                "amount": amount or 0.0,
+                "closedate_utc": dt.isoformat() if dt else None,
+                "month": dt_to_month_key(dt) if dt else None,
+                "dealstage": p.get("dealstage"),
+                "company_id": company_id,
+                "source_raw": source_join
+            })
+
+        paging = data.get("paging", {})
+        nxt = paging.get("next", {})
+        after = nxt.get("after")
+        if not after:
+            break
+
+        time.sleep(0.12)  # suavecito para no golpear rate limits
+
+    df = pd.DataFrame(all_rows)
+    if df.empty:
+        return df
+
+    # normaliza company_id
+    df["company_id"] = df["company_id"].fillna("NO_COMPANY")
+    df["month"] = df["month"].fillna("NO_DATE")
+    return df
+
+# =========================================================
+# QUICKBOOKS
+# =========================================================
+
+def qbo_base_url():
+    return "https://sandbox-quickbooks.api.intuit.com" if CONFIG["QBO_ENV"] == "sandbox" else "https://quickbooks.api.intuit.com"
+
+def qbo_get_access_token():
+    # Refresh token -> access token
+    # Endpoint oficial: https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer
+    token_url = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
+    auth = (CONFIG["QBO_CLIENT_ID"], CONFIG["QBO_CLIENT_SECRET"])
+    headers = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
+    data = {"grant_type": "refresh_token", "refresh_token": CONFIG["QBO_REFRESH_TOKEN"]}
+
+    r = requests.post(token_url, headers=headers, data=data, auth=auth, timeout=60)
+    r.raise_for_status()
+    j = r.json()
+    return j["access_token"]
+
+def qbo_headers(access_token):
+    return {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+def qbo_query(access_token, query):
+    realm_id = CONFIG["QBO_REALM_ID"]
+    if str(realm_id).startswith("PASTE_"):
+        raise ValueError("Falta QBO_REALM_ID")
+    url = f"{qbo_base_url()}/v3/company/{realm_id}/query"
+    params = {"query": query, "minorversion": "75"}
+    r = requests.get(url, headers=qbo_headers(access_token), params=params, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+def qbo_get_item(access_token, item_id, cache):
+    if CONFIG["CACHE_ITEMS"] and item_id in cache:
+        return cache[item_id]
+
+    # Query Item por Id
+    j = qbo_query(access_token, f"select * from Item where Id = '{item_id}'")
+    items = (((j.get("QueryResponse") or {}).get("Item")) or [])
+    item = items[0] if items else None
+    if CONFIG["CACHE_ITEMS"]:
+        cache[item_id] = item
+    return item
+
+def qbo_fetch_invoices(access_token, date_from, date_to):
+    # QBO query usa fechas 'YYYY-MM-DD' en TxnDate
+    d1 = date_from.strftime("%Y-%m-%d")
+    d2 = date_to.strftime("%Y-%m-%d")
+    q = f"select * from Invoice where TxnDate >= '{d1}' and TxnDate <= '{d2}'"
+    j = qbo_query(access_token, q)
+    inv = (((j.get("QueryResponse") or {}).get("Invoice")) or [])
+    return inv
+
+def extract_invoice_profit(access_token, invoices):
+    """
+    Profit estimado:
+      - Revenue: Invoice.TotalAmt
+      - Cost: suma de (Qty * Item.PurchaseCost) cuando existe.
+      - Si no existe costo en algún item -> cae a DEFAULT_COST_RATE para ese invoice.
+    """
+    item_cache = {}
+    rows = []
+
+    for inv in invoices:
+        doc = inv.get("DocNumber")
+        txn_date = inv.get("TxnDate")
+        customer_ref = (inv.get("CustomerRef") or {}).get("value")
+        total_amt = safe_float(inv.get("TotalAmt")) or 0.0
+
+        # mes
+        try:
+            dt = parser.isoparse(txn_date)
+        except Exception:
+            dt = None
+        month = dt.strftime("%Y-%m") if dt else "NO_DATE"
+
+        lines = inv.get("Line") or []
+        est_cost = 0.0
+        any_unknown_cost = False
+        has_item_lines = False
+
+        for ln in lines:
+            if ln.get("DetailType") != "SalesItemLineDetail":
+                continue
+            has_item_lines = True
+            detail = ln.get("SalesItemLineDetail") or {}
+            qty = safe_float(detail.get("Qty")) or 0.0
+            item_ref = (detail.get("ItemRef") or {}).get("value")
+            if not item_ref:
+                any_unknown_cost = True
+                continue
+
+            item = qbo_get_item(access_token, item_ref, item_cache)
+            # PurchaseCost suele existir en items (según tipo/config)
+            purchase_cost = None
+            if item:
+                purchase_cost = safe_float(item.get("PurchaseCost"))
+
+            if purchase_cost is None:
+                any_unknown_cost = True
+                continue
+
+            est_cost += qty * purchase_cost
+
+        if not has_item_lines:
+            # no hay items, probablemente es servicio/manual; no podemos estimar
+            any_unknown_cost = True
+
+        if any_unknown_cost:
+            # fallback: costo = revenue * DEFAULT_COST_RATE
+            est_cost = total_amt * float(CONFIG["DEFAULT_COST_RATE"])
+            cost_method = "default_rate"
+        else:
+            cost_method = "item_purchase_cost"
+
+        profit = total_amt - est_cost
+
+        rows.append({
+            "qbo_docnumber": doc,
+            "qbo_txndate": txn_date,
+            "month": month,
+            "qbo_customer_id": str(customer_ref) if customer_ref else "NO_CUSTOMER",
+            "qbo_revenue": total_amt,
+            "qbo_est_cost": est_cost,
+            "qbo_profit": profit,
+            "cost_method": cost_method
+        })
+
+    return pd.DataFrame(rows)
+
+# =========================================================
+# MERGE + OUTPUT
+# =========================================================
+
+def main():
+    # --- Dates ---
+    date_to = iso_to_dt(CONFIG["DATE_TO"]) or now_utc()
+    date_from = iso_to_dt(CONFIG["DATE_FROM"]) or (date_to.replace(year=date_to.year - 1))
+
+    # --- HUBSPOT Paid Search deals ---
+    hs_df = fetch_hubspot_paidsearch_deals()
+    if hs_df.empty:
+        print("No encontré deals Paid Search en HubSpot con esos filtros/rango.")
+        hs_rev_by_company = pd.DataFrame(columns=["company_id", "month", "hs_paidsearch_revenue"])
+    else:
+        hs_rev_by_company = (
+            hs_df.groupby(["company_id", "month"], as_index=False)
+                 .agg(hs_paidsearch_revenue=("amount", "sum"),
+                      deals=("deal_id", "nunique"))
+        )
+
+    # --- QBO invoices ---
+    access_token = qbo_get_access_token()
+    invoices = qbo_fetch_invoices(access_token, date_from, date_to)
+    qbo_lines_df = extract_invoice_profit(access_token, invoices)
+
+    if qbo_lines_df.empty:
+        print("No encontré invoices en QBO en ese rango.")
+        qbo_by_customer_month = pd.DataFrame(columns=["qbo_customer_id", "month", "qbo_revenue", "qbo_profit", "qbo_est_cost"])
+    else:
+        qbo_by_customer_month = (
+            qbo_lines_df.groupby(["qbo_customer_id", "month"], as_index=False)
+                        .agg(qbo_revenue=("qbo_revenue", "sum"),
+                             qbo_est_cost=("qbo_est_cost", "sum"),
+                             qbo_profit=("qbo_profit", "sum"),
+                             invoices=("qbo_docnumber", "nunique"))
+        )
+
+    # =====================================================
+    # MAPPING: HubSpot company_id <-> QBO customer_id
+    # =====================================================
+    # IMPORTANTE:
+    # HubSpot "company_id" NO es lo mismo que QBO "customer_id".
+    # Necesitas un puente.
+    #
+    # OPCIÓN A (recomendado):
+    #   Crear una tabla de mapeo manual (CSV) con columnas:
+    #     hubspot_company_id,qbo_customer_id
+    #
+    # Si existe mapping.csv en la carpeta, el script lo usa.
+    mapping_path = "mapping.csv"
+    if os.path.exists(mapping_path):
+        mp = pd.read_csv(mapping_path, dtype=str)
+        mp = mp.rename(columns={"hubspot_company_id": "company_id"})
+        mp["company_id"] = mp["company_id"].fillna("")
+        mp["qbo_customer_id"] = mp["qbo_customer_id"].fillna("")
+        # merge para pasar de company_id -> qbo_customer_id
+        hs_m = hs_rev_by_company.merge(mp, on="company_id", how="left")
+    else:
+        # sin mapping, igual sacamos outputs separados
+        hs_m = hs_rev_by_company.copy()
+        hs_m["qbo_customer_id"] = None
+
+    # merge final por qbo_customer_id + month
+    merged = hs_m.merge(qbo_by_customer_month, on=["qbo_customer_id", "month"], how="left")
+
+    # métricas
+    merged["qbo_profit_margin"] = merged["qbo_profit"] / merged["qbo_revenue"]
+    merged["profit_vs_paidsearch_rev"] = merged["qbo_profit"] / merged["hs_paidsearch_revenue"]
+
+    # Output 1: por customer + month
+    out1 = "paidsearch_revenue_vs_profit_by_month.csv"
+    merged.to_csv(out1, index=False)
+
+    # Output 2: total por customer
+    out2_df = (
+        merged.groupby(["qbo_customer_id"], as_index=False)
+              .agg(hs_paidsearch_revenue=("hs_paidsearch_revenue", "sum"),
+                   qbo_revenue=("qbo_revenue", "sum"),
+                   qbo_est_cost=("qbo_est_cost", "sum"),
+                   qbo_profit=("qbo_profit", "sum"))
+    )
+    out2_df["qbo_profit_margin"] = out2_df["qbo_profit"] / out2_df["qbo_revenue"]
+    out2 = "paidsearch_revenue_vs_profit_by_customer.csv"
+    out2_df.to_csv(out2, index=False)
+
+    print("\n✅ Listo. Archivos generados:")
+    print(f" - {out1}")
+    print(f" - {out2}")
+    if not os.path.exists(mapping_path):
+        print("\n⚠️ Falta mapping.csv para cruzar HubSpot company_id con QBO customer_id.")
+        print("   Crea mapping.csv con columnas: hubspot_company_id,qbo_customer_id")
+
+if __name__ == "__main__":
+    main()
